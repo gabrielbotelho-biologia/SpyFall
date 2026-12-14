@@ -51,6 +51,7 @@ input,textarea{font:inherit;color:var(--ink)}
 .btn.yellow{background:linear-gradient(180deg,#ffe066,var(--yellow));color:#5a3d00}
 .btn.ghost{background:rgba(255,255,255,.09);border:1px solid var(--line);box-shadow:none;color:var(--ink)}
 .btn.small{padding:11px 14px;font-size:15px;border-radius:15px}
+.namerow{display:flex;gap:9px;align-items:stretch}.namerow input{flex:1 1 auto;min-width:0;width:auto}.namerow .btn{flex:0 0 auto;width:auto;margin:0;padding:11px 16px;font-size:15px;white-space:nowrap}
 .btnrow{display:flex;gap:9px}.btnrow .btn.small{font-size:14px;padding:11px 6px;white-space:nowrap}.btnrow .btn{flex:1}
 .field{margin:12px 0}
 .field label{display:block;font-weight:800;font-size:13px;letter-spacing:.05em;text-transform:uppercase;color:var(--muted);margin-bottom:7px}
@@ -481,7 +482,7 @@ function avatarPicker(selected,takenMap,onPickAttr){return `<div class="avatars"
 function minutesSeg(cur,attr){return `<div class="seg">`+[4,6,8].map(m=>`<button class="${cur===m?"on":""}" ${attr}="${m}">${m} min</button>`).join("")+`</div>`}
 function playerRows(showScore){return `<div class="players">`+view.players.map(p=>`<div class="prow ${p.connected?"":"off"}"><img src="${AV(p.avatar)}" alt=""><div><div class="nm">${esc(p.name)} ${p.id===view.hostId?'<span class="pill host">ANFITRIÃO</span>':""} ${p.id===meId?'<span class="pill you">VOCÊ</span>':""} ${!p.connected?'<span class="pill off">DESCONECTADO</span>':""} ${p.nameReady===false?'<span class="pill off">ESCOLHENDO NOME</span>':""}</div><div class="sub">${avName(p.avatar)} · ${p.stats.rounds} rodada(s) · espião ${p.stats.spyTimes}x</div></div>${showScore?`<div class="pts"><b>${p.score}</b><small>pontos</small></div>`:""}</div>`).join("")+`</div>`}
 /* ----- Menu ----- */
-function renderMenu(){mode=null;view=null;priv=null;const sess=store.get("spyfall_session",null);const salaParam=new URLSearchParams(location.search).get("sala");
+function renderMenu(){clearWaitWatchdog();mode=null;view=null;priv=null;const sess=store.get("spyfall_session",null);const salaParam=new URLSearchParams(location.search).get("sala");
  $("foot").textContent="3 a 10 jogadores · um espião · nenhum lugar para se esconder";
  $("screen").innerHTML=`
  <img class="logo" src="${ASSETS.logo}" alt="SpyFall">
@@ -548,7 +549,7 @@ function startLocalGame(){const names=localSetup.players.map((p,i)=>p.name.trim(
 function syncLocalView(){view=SpyCore.publicView(localState);resetNotesIfNeeded()}
 /* ----- Lobby online ----- */
 let lobbyNameDraft=null;
-function renderLobby(){const taken={};view.players.forEach(p=>{if(p.id!==meId)taken[p.avatar]=p.name});
+function renderLobby(){clearWaitWatchdog();const taken={};view.players.forEach(p=>{if(p.id!==meId)taken[p.avatar]=p.name});
  const me=pById(meId);const isHost=meId===view.hostId;
  const oldInput=$("lbName");const wasFocused=oldInput&&document.activeElement===oldInput;
  const oldValue=oldInput?oldInput.value:null;const oldStart=oldInput?oldInput.selectionStart:null;const oldEnd=oldInput?oldInput.selectionEnd:null;
@@ -566,7 +567,7 @@ function renderLobby(){const taken={};view.players.forEach(p=>{if(p.id!==meId)ta
  <p>${view.players.length}/10 jogadores · mínimo 3 para começar</p></div>
  <div class="card"><h2>🕵️ Seu perfil na sala</h2>
  <p>${me&&me.nameReady===false?"Escolha como você vai aparecer para a galera.":"Você pode trocar nome e personagem até a rodada começar."}</p>
- <div class="field"><label>Seu nome</label><div class="btnrow" style="align-items:stretch"><input id="lbName" maxlength="18" placeholder="Como te chamam?" value="${esc(shownName||"")}" autocomplete="nickname" style="flex:1;min-width:0"><button class="btn mint small" id="lbSaveName" style="flex:0 0 auto">Salvar nome</button></div></div>
+ <div class="field"><label>Seu nome</label><div class="namerow"><input id="lbName" maxlength="18" placeholder="Como te chamam?" value="${esc(shownName||"")}" autocomplete="nickname" enterkeyhint="done"><button class="btn mint small" id="lbSaveName">Salvar</button></div></div>
  <div class="field"><label>Seu personagem</label>${avatarPicker(me?me.avatar:prefs.avatar,taken,"data-lav")}</div></div>
  <div class="card"><h2>👥 Na sala</h2>${playerRows(true)}
  ${isHost?`<div class="field"><label>Tempo de interrogatório</label><div id="lbMin">${minutesSeg(view.settings.minutes,"data-min")}</div></div>
@@ -855,24 +856,26 @@ function randRoom(){const c="ABCDEFGHJKMNPQRSTUVWXYZ";let s="";for(let i=0;i<6;i
 function topic(suffix){return "spyfall/v1/"+roomCode+"/"+suffix}
 const BROKERS=["wss://broker.emqx.io:8084/mqtt","wss://broker.hivemq.com:8884/mqtt"];
 let connectSeq=0;
-function connectionError(retry){
+let waitWatchdog=null;
+function clearWaitWatchdog(){if(waitWatchdog){clearTimeout(waitWatchdog);waitWatchdog=null}}
+function connectionError(retry){clearWaitWatchdog();
  $("screen").innerHTML=`<div class="card" style="text-align:center"><div style="font-size:44px">📡</div><h2>Não consegui conectar</h2><p>O servidor online não respondeu. Confira sua internet e tente de novo — a sala não foi perdida.</p><button class="btn coral" id="wRetry">↻ Tentar de novo</button><button class="btn ghost" id="wBack">Voltar ao menu</button></div>`;
  $("wRetry").onclick=()=>{sfx("tap");retry&&retry()};
  $("wBack").onclick=()=>{leaveRoom(true);renderMenu()};
 }
 function connectMQTT(onReady,onFail,brokerIdx){
- const seq=++connectSeq;let settled=false,cli=null;
- const fail=()=>{if(settled||seq!==connectSeq)return;settled=true;clearTimeout(timer);
+ const seq=++connectSeq;let settled=false,cli=null,timer=null;
+ const fail=()=>{if(settled||seq!==connectSeq)return;settled=true;if(timer)clearTimeout(timer);
   try{cli&&cli.end(true)}catch(e){} if(mqttCli===cli)mqttCli=null;
   if(onFail)onFail();else toast("Falha na conexão online. Verifique sua internet.",3600)};
  if(typeof mqtt==="undefined"){fail();return}
  if(mqttCli){try{mqttCli.end(true)}catch(e){}mqttCli=null}
- try{cli=mqtt.connect(BROKERS[brokerIdx||0],{clientId:"spy_"+randId(10),clean:true,connectTimeout:10000,reconnectPeriod:0})}
+ try{cli=mqtt.connect(BROKERS[brokerIdx||0],{clientId:"spy_"+randId(10),clean:true,connectTimeout:7000,reconnectPeriod:0})}
  catch(e){fail();return}
  mqttCli=cli;
- const timer=setTimeout(fail,15000);
+ timer=setTimeout(fail,8000);
  cli.on("connect",()=>{if(seq!==connectSeq||mqttCli!==cli)return;
-  if(!settled){settled=true;clearTimeout(timer);cli.options.reconnectPeriod=3000;onReady&&onReady()}
+  if(!settled){settled=true;clearTimeout(timer);cli.options.reconnectPeriod=3000;try{onReady&&onReady()}catch(e){if(onFail)onFail();else connectionError(null)}}
   else if(mode==="host"&&hostSess)hostSess.publish()});
  cli.on("message",(t,payload)=>{if(mqttCli!==cli)return;const msg=payload.toString();
   if(t===topic("pub")){try{onPub(JSON.parse(msg))}catch(e){}}
@@ -887,7 +890,7 @@ function connectMQTT(onReady,onFail,brokerIdx){
 function subscribeOrFail(topics,cb,retry){
  let done=false;const timer=setTimeout(()=>{if(!done){done=true;connectionError(retry)}},8000);
  try{mqttCli.subscribe(topics,{qos:1},err=>{if(done)return;done=true;clearTimeout(timer);
-  if(err)connectionError(retry);else cb()})}
+  if(err)connectionError(retry);else{try{cb()}catch(e){connectionError(retry)}}})}
  catch(e){if(!done){done=true;clearTimeout(timer);connectionError(retry)}}
 }
 function publishPub(pub){if(mqttCli)mqttCli.publish(topic("pub"),JSON.stringify(pub),{retain:true,qos:1});
@@ -902,8 +905,10 @@ function onViewChanged(){if(!view)return;syncSessionProfile();if(view.phase!=="l
  if(view.lastVote)lastVoteSeen=Math.max(lastVoteSeen,view.lastVote.seq);
  if(view.phase==="card"&&priv&&priv.round!==view.round)priv=null;
  render()}
-function waitingScreen(title,sub){$("screen").innerHTML=`<div class="card" style="text-align:center"><div class="spin"></div><h2>${title}</h2><p>${sub}</p><button class="btn ghost" id="wCancel">Cancelar</button></div>`;
- $("wCancel").onclick=()=>{connectSeq++;leaveRoom(true);renderMenu()}}
+function waitingScreen(title,sub,onTimeout){$("screen").innerHTML=`<div class="card" style="text-align:center"><div class="spin"></div><h2>${title}</h2><p>${sub}</p><button class="btn ghost" id="wCancel">Cancelar</button></div>`;
+ clearWaitWatchdog();
+ if(onTimeout)waitWatchdog=setTimeout(()=>{waitWatchdog=null;connectSeq++;try{onTimeout()}catch(e){connectionError(null)}},20000);
+ $("wCancel").onclick=()=>{clearWaitWatchdog();connectSeq++;leaveRoom(true);renderMenu()}}
 function syncSessionProfile(){if(!view||!meId||mode==="local")return;const me=pById(meId);if(!me)return;
  const sess=store.get("spyfall_session",null);if(!sess||sess.room!==roomCode||sess.meId!==meId)return;
  if(sess.name!==me.name||sess.avatar!==me.avatar||sess.nameReady!==(me.nameReady!==false)){
@@ -916,7 +921,7 @@ function createRoom(){const prof=provisionalProfile(null);const name=prof.name,a
  hostSess=new HostSession(state,publishPub,publishPriv);
  clientSess=new ClientSession(meId,myToken,()=>{});
  const attempt=brokerIdx=>{
-  waitingScreen("Criando sua sala…",brokerIdx?"O primeiro servidor não respondeu. Tentando outro…":"Preparando o esconderijo do espião.");
+  waitingScreen("Criando sua sala…",brokerIdx?"O primeiro servidor não respondeu. Tentando outro…":"Preparando o esconderijo do espião.",()=>connectionError(()=>attempt(0)));
   connectMQTT(()=>subscribeOrFail([topic("act"),topic("p/"+myToken)],()=>{
    hostSess.handle({type:"join",playerId:meId,token:myToken,name,nameReady:prof.nameReady,avatar});
    store.set("spyfall_session",{room:roomCode,meId,token:myToken,isHost:true,name,avatar,nameReady:prof.nameReady});syncSessionProfile();
@@ -928,7 +933,7 @@ function joinRoom(code,saved){const prof=provisionalProfile(saved);let name=prof
  meId=saved?saved.meId:"p"+randId(8);myToken=saved?saved.token:randId(16);
  clientSess=new ClientSession(meId,myToken,act=>{if(mqttCli)mqttCli.publish(topic("act"),JSON.stringify(act),{qos:1})});
  const attempt=brokerIdx=>{
-  waitingScreen("Entrando na sala "+esc(code)+"…",brokerIdx?"Procurando a sala em outro servidor…":"Procurando o anfitrião…");
+  waitingScreen("Entrando na sala "+esc(code)+"…",brokerIdx?"Procurando a sala em outro servidor…":"Procurando o anfitrião…",()=>connectionError(()=>attempt(0)));
   let joined=false,gaveUp=false;
   const giveUp=()=>{if(joined||gaveUp||mode!=="client")return;gaveUp=true;clearTimeout(joinTimeout);
    if(brokerIdx===0)attempt(1);
@@ -955,7 +960,7 @@ function reconnectSaved(){const sess=store.get("spyfall_session",null);if(!sess)
   hostSess=new HostSession(saved,publishPub,publishPriv);
   clientSess=new ClientSession(meId,myToken,()=>{});
   const attempt=brokerIdx=>{
-   waitingScreen("Voltando para a sala "+esc(roomCode)+"…",brokerIdx?"Tentando outro servidor…":"Restaurando a partida de onde parou.");
+   waitingScreen("Voltando para a sala "+esc(roomCode)+"…",brokerIdx?"Tentando outro servidor…":"Restaurando a partida de onde parou.",()=>connectionError(()=>attempt(0)));
    connectMQTT(()=>subscribeOrFail([topic("act"),topic("p/"+myToken)],()=>{
     hostSess.handle({type:"join",playerId:meId,token:myToken,name:sess.name,nameReady:sess.nameReady,avatar:sess.avatar});
     hostSess.publishAllPrivate();startPing()},()=>attempt(0)),
@@ -1009,7 +1014,11 @@ document.addEventListener("DOMContentLoaded",()=>{
   crossed.has(i)?crossed.delete(i):crossed.add(i);sfx("tap");refreshPlaces()});
  window.addEventListener("beforeinstallprompt",e=>{e.preventDefault();deferredInstall=e;$("btnInstall").classList.remove("hidden")});
  $("btnInstall").onclick=async()=>{if(!deferredInstall)return;deferredInstall.prompt();await deferredInstall.userChoice;deferredInstall=null;$("btnInstall").classList.add("hidden")};
- if("serviceWorker" in navigator&&location.protocol.startsWith("http"))navigator.serviceWorker.register("sw.js").catch(()=>{});
+ if("serviceWorker" in navigator&&location.protocol.startsWith("http")){
+ let swReloaded=false;const hadController=!!navigator.serviceWorker.controller;
+ navigator.serviceWorker.addEventListener("controllerchange",()=>{if(swReloaded||!hadController)return;swReloaded=true;location.reload()});
+ navigator.serviceWorker.register("sw.js",{updateViaCache:"none"}).then(r=>r.update()).catch(()=>{});
+}
  const dm=location.hash.match(/demo=(\w+)/);
  if(dm)demo(dm[1]);else renderMenu();
 });
