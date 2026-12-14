@@ -266,10 +266,12 @@ const SpyCore=(()=>{
  function addPlayer(s,p){if(s.players.length>=10)return{ok:false,error:"Sala cheia (máx. 10)."};
   if(s.players.some(x=>x.avatar===p.avatar))return{ok:false,error:"Esse personagem já foi escolhido."};
   if(s.players.some(x=>x.id===p.id))return{ok:false,error:"Jogador já está na sala."};
-  s.players.push({id:p.id,name:String(p.name||"Jogador").slice(0,18),avatar:p.avatar,score:0,connected:true,accUsed:0,stats:newStats(),token:p.token||null});
+  s.players.push({id:p.id,name:String(p.name||"Novo jogador").trim().slice(0,18)||"Novo jogador",nameReady:p.nameReady!==false,avatar:p.avatar,score:0,connected:true,accUsed:0,stats:newStats(),token:p.token||null});
   if(!s.hostId)s.hostId=p.id;return{ok:true}}
  function startRound(s,rng,now){rng=rng||Math.random;now=now||Date.now();
   if(s.players.length<3)return{ok:false,error:"Precisa de pelo menos 3 jogadores."};
+   if(s.players.some(p=>p.nameReady===false||!String(p.name||"").trim()))return{ok:false,error:"Todo mundo precisa escolher um nome no lobby antes de começar."};
+   if(new Set(s.players.map(p=>String(p.name).trim().toLowerCase())).size!==s.players.length)return{ok:false,error:"Tem nomes repetidos na sala — alguém precisa trocar no lobby."};
   let placeId;do{placeId=Math.floor(rng()*30)}while(placeId===s.lastPlaceId);
   s.lastPlaceId=placeId;
   const spy=s.players[Math.floor(rng()*s.players.length)];
@@ -351,7 +353,7 @@ const SpyCore=(()=>{
   const right=placeId===s.secret.placeId;
   return endRound(s,right?"spyGuessed":"spyWrongGuess",{guessPlaceId:placeId})}
  function publicView(s){const v={phase:s.phase,room:s.room,hostId:s.hostId,round:s.round,settings:clone(s.settings),
-   players:s.players.map(p=>({id:p.id,name:p.name,avatar:p.avatar,score:p.score,connected:p.connected,accUsed:p.accUsed,stats:clone(p.stats)})),
+   players:s.players.map(p=>({id:p.id,name:p.name,nameReady:p.nameReady!==false,avatar:p.avatar,score:p.score,connected:p.connected,accUsed:p.accUsed,stats:clone(p.stats)})),
    turn:clone(s.turn),deadline:s.deadline,readyIds:s.readyIds.slice(),voteSeq:s.voteSeq,lastVote:s.lastVote?clone(s.lastVote):null,
    vote:s.vote?{kind:s.vote.kind,accuser:s.vote.accuser,target:s.vote.target,votedIds:Object.keys(s.vote.votes),eligible:eligibleVoters(s)}:null,
    reveal:s.phase==="reveal"?clone(s.reveal):null};
@@ -376,11 +378,14 @@ class HostSession{
   switch(act.type){
    case "join":{const existing=SpyCore.byId(s,act.playerId);
      if(existing){if(existing.token!==act.token){this.fail(act.token,"Sessão inválida.");return{ok:false}}
-       existing.connected=true;existing.name=String(act.name||existing.name).slice(0,18);
-       if(s.phase==="lobby"&&act.avatar&&!s.players.some(p=>p.id!==act.playerId&&p.avatar===act.avatar))existing.avatar=act.avatar;
+       existing.connected=true; // reconexão mantém nome/personagem já escolhidos no lobby
        this.publish();this.publishPrivate(existing);return{ok:true,reconnected:true}}
      if(s.phase!=="lobby"){this.fail(act.token,"A partida já começou. Espere a próxima rodada no lobby.");return{ok:false}}
-     r=SpyCore.addPlayer(s,{id:act.playerId,name:act.name,avatar:act.avatar,token:act.token});
+     let joinAvatar=act.avatar;
+     if(s.players.some(p=>p.avatar===joinAvatar)){const free=AVATARS.find(a=>!s.players.some(p=>p.avatar===a[0]));if(free)joinAvatar=free[0]}
+     const joinName=String(act.name||"Novo jogador").trim().slice(0,18)||"Novo jogador";
+     const joinNameReady=act.nameReady!==false&&!s.players.some(p=>String(p.name).trim().toLowerCase()===joinName.toLowerCase());
+     r=SpyCore.addPlayer(s,{id:act.playerId,name:joinName,nameReady:joinNameReady,avatar:joinAvatar,token:act.token});
      if(!r.ok){this.fail(act.token,r.error);return r}
      this.publish();return r}
    case "ping":if(authed){sender.connected=true;sender.lastPing=now}return{ok:true};
@@ -389,9 +394,15 @@ class HostSession{
   if(!authed){this.fail(act.token,"Sessão inválida.");return{ok:false}}
   const isHost=act.playerId===s.hostId;
   switch(act.type){
-   case "avatar":if(s.phase!=="lobby")r={ok:false,error:"Só dá para trocar no lobby."};
-     else if(s.players.some(p=>p.id!==act.playerId&&p.avatar===act.avatar))r={ok:false,error:"Esse personagem já foi escolhido."};
-     else sender.avatar=act.avatar;break;
+   case "avatar":case "profile":{if(s.phase!=="lobby"){r={ok:false,error:"Só dá para trocar no lobby."};break}
+     const nextName=act.name!==undefined?String(act.name||"").trim().slice(0,18):sender.name;
+     const nextAvatar=act.avatar||sender.avatar;
+     if(!nextName)r={ok:false,error:"Escolha um nome para entrar na partida."};
+     else if(!AVATARS.some(a=>a[0]===nextAvatar))r={ok:false,error:"Personagem inválido."};
+     else if(s.players.some(p=>p.id!==act.playerId&&p.avatar===nextAvatar))r={ok:false,error:"Esse personagem já foi escolhido."};
+     else if(s.players.some(p=>p.id!==act.playerId&&String(p.name).trim().toLowerCase()===nextName.toLowerCase()))r={ok:false,error:"Esse nome já está na sala. Escolha outro."};
+     else{sender.name=nextName;sender.nameReady=true;sender.avatar=nextAvatar}
+     break}
    case "settings":if(!isHost)r={ok:false,error:"Só o anfitrião muda o tempo."};
      else if([4,6,8].includes(act.minutes))s.settings.minutes=act.minutes;break;
    case "start":case "rematch":if(!isHost)r={ok:false,error:"Só o anfitrião começa."};
@@ -456,7 +467,7 @@ function resetNotesIfNeeded(){const key=(mode||"")+"|"+(roomCode||"local")+"|"+(
 function avatarPicker(selected,takenMap,onPickAttr){return `<div class="avatars">`+AVATARS.map(([id,nm])=>{const who=takenMap&&takenMap[id];
  return `<button class="avpick ${selected===id?"on":""} ${who&&selected!==id?"taken":""}" ${who&&selected!==id?"disabled":""} ${onPickAttr}="${id}" aria-label="${nm}">${who&&selected!==id?`<span class="who">${esc(who)}</span>`:""}<img src="${AV(id)}" alt=""><small>${nm}</small></button>`}).join("")+`</div>`}
 function minutesSeg(cur,attr){return `<div class="seg">`+[4,6,8].map(m=>`<button class="${cur===m?"on":""}" ${attr}="${m}">${m} min</button>`).join("")+`</div>`}
-function playerRows(showScore){return `<div class="players">`+view.players.map(p=>`<div class="prow ${p.connected?"":"off"}"><img src="${AV(p.avatar)}" alt=""><div><div class="nm">${esc(p.name)} ${p.id===view.hostId?'<span class="pill host">ANFITRIÃO</span>':""} ${p.id===meId?'<span class="pill you">VOCÊ</span>':""} ${!p.connected?'<span class="pill off">DESCONECTADO</span>':""}</div><div class="sub">${avName(p.avatar)} · ${p.stats.rounds} rodada(s) · espião ${p.stats.spyTimes}x</div></div>${showScore?`<div class="pts"><b>${p.score}</b><small>pontos</small></div>`:""}</div>`).join("")+`</div>`}
+function playerRows(showScore){return `<div class="players">`+view.players.map(p=>`<div class="prow ${p.connected?"":"off"}"><img src="${AV(p.avatar)}" alt=""><div><div class="nm">${esc(p.name)} ${p.id===view.hostId?'<span class="pill host">ANFITRIÃO</span>':""} ${p.id===meId?'<span class="pill you">VOCÊ</span>':""} ${!p.connected?'<span class="pill off">DESCONECTADO</span>':""} ${p.nameReady===false?'<span class="pill off">ESCOLHENDO NOME</span>':""}</div><div class="sub">${avName(p.avatar)} · ${p.stats.rounds} rodada(s) · espião ${p.stats.spyTimes}x</div></div>${showScore?`<div class="pts"><b>${p.score}</b><small>pontos</small></div>`:""}</div>`).join("")+`</div>`}
 /* ----- Menu ----- */
 function renderMenu(){mode=null;view=null;priv=null;const sess=store.get("spyfall_session",null);const salaParam=new URLSearchParams(location.search).get("sala");
  $("foot").textContent="3 a 10 jogadores · um espião · nenhum lugar para se esconder";
@@ -471,29 +482,25 @@ function renderMenu(){mode=null;view=null;priv=null;const sess=store.get("spyfal
  <button class="btn ghost" id="mHelp">🕵️ Como joga</button>
  <div class="card"><h2>🗂️ 30 lugares secretos</h2><p>Da estação espacial ao navio pirata: o espião precisa descobrir onde está só ouvindo as respostas.</p>
  <div style="display:flex;gap:8px">${[8,16,25].map(i=>`<img src="${PLACEIMG(i)}" alt="${PLACES[i][0]}" style="flex:1;width:30%;border-radius:14px;border:2px solid var(--line)">`).join("")}</div></div>`;
- $("mCreate").onclick=()=>{sfx("tap");renderOnlineForm("create")};
+ $("mCreate").onclick=()=>{sfx("tap");createRoom()};
  $("mJoin").onclick=()=>{sfx("tap");renderOnlineForm("join")};
  $("mLocal").onclick=()=>{sfx("tap");renderLocalSetup()};
  $("mHelp").onclick=()=>$("ovHelp").classList.add("on");
- const jl=$("mJoinLink");if(jl)jl.onclick=()=>renderOnlineForm("join",salaParam.toUpperCase());
+ const jl=$("mJoinLink");if(jl)jl.onclick=()=>{sfx("tap");joinRoom(salaParam.toUpperCase())};
  const rc=$("mReconnect");if(rc)rc.onclick=reconnectSaved;
 }
-function renderOnlineForm(kind,prefillCode){let selAvatar=prefs.avatar;
+function renderOnlineForm(kind,prefillCode){
  $("screen").innerHTML=`
- <div class="card"><h2>${kind==="create"?"🌐 Criar sala online":"🔑 Entrar na sala"}</h2>
- <p>${kind==="create"?"Você será o anfitrião. Compartilhe o código com a galera (3 a 10 jogadores).":"Digite o código de 6 letras que o anfitrião compartilhou."}</p>
- <div class="field"><label>Seu nome</label><input id="fName" maxlength="18" placeholder="Como te chamam?" value="${esc(prefs.name)}"></div>
- ${kind==="join"?`<div class="field"><label>Código da sala</label><input id="fCode" class="codeinput" maxlength="6" placeholder="ABCDEF" value="${esc(prefillCode||"")}"></div>`:`<div class="field"><label>Tempo de interrogatório</label><div id="fMin">${minutesSeg(prefs.minutes,"data-min")}</div></div>`}
- <div class="field"><label>Seu personagem</label><div id="fAv">${avatarPicker(selAvatar,null,"data-av")}</div></div>
- <button class="btn coral" id="fGo">${kind==="create"?"Criar sala":"Entrar na sala"}</button>
+ <div class="card"><h2>🔑 Entrar na sala</h2>
+ <p>Digite o código de 6 letras que o anfitrião compartilhou. Você escolhe nome e personagem já dentro da sala.</p>
+ <div class="field"><label>Código da sala</label><input id="fCode" class="codeinput" maxlength="6" placeholder="ABCDEF" value="${esc(prefillCode||"")}" autocomplete="off" autocapitalize="characters"></div>
+ <button class="btn coral" id="fGo">Entrar na sala</button>
  <button class="btn ghost" id="fBack">Voltar</button></div>`;
  $("fBack").onclick=renderMenu;
- $("fAv").addEventListener("click",e=>{const b=e.target.closest("[data-av]");if(!b)return;selAvatar=b.dataset.av;sfx("tap");$("fAv").innerHTML=avatarPicker(selAvatar,null,"data-av")});
- const fm=$("fMin");if(fm)fm.addEventListener("click",e=>{const b=e.target.closest("[data-min]");if(!b)return;prefs.minutes=+b.dataset.min;savePrefs();fm.innerHTML=minutesSeg(prefs.minutes,"data-min")});
- $("fGo").onclick=()=>{const name=$("fName").value.trim();if(!name){toast("Digite seu nome primeiro 🙂");return}
-  prefs.name=name;prefs.avatar=selAvatar;savePrefs();
-  if(kind==="create")createRoom(name,selAvatar);
-  else{const code=$("fCode").value.trim().toUpperCase();if(code.length!==6){toast("O código tem 6 letras.");return}joinRoom(code,name,selAvatar)}};
+ const go=()=>{const code=$("fCode").value.trim().toUpperCase();if(code.length!==6){toast("O código tem 6 letras.");return}sfx("tap");joinRoom(code)};
+ $("fGo").onclick=go;
+ $("fCode").addEventListener("keydown",e=>{if(e.key==="Enter")go()});
+ setTimeout(()=>{const el=$("fCode");if(el&&!prefillCode)el.focus()},50);
 }
 /* ----- Passa o celular: setup ----- */
 let localSetup=store.get("spyfall_local",null);
@@ -528,26 +535,47 @@ function startLocalGame(){const names=localSetup.players.map((p,i)=>p.name.trim(
 }
 function syncLocalView(){view=SpyCore.publicView(localState);resetNotesIfNeeded()}
 /* ----- Lobby online ----- */
+let lobbyNameDraft=null;
 function renderLobby(){const taken={};view.players.forEach(p=>{if(p.id!==meId)taken[p.avatar]=p.name});
  const me=pById(meId);const isHost=meId===view.hostId;
- $("foot").textContent=isHost?"Você é o anfitrião: comece quando todo mundo entrar.":"Aguardando o anfitrião começar…";
+ const oldInput=$("lbName");const wasFocused=oldInput&&document.activeElement===oldInput;
+ const oldValue=oldInput?oldInput.value:null;const oldStart=oldInput?oldInput.selectionStart:null;const oldEnd=oldInput?oldInput.selectionEnd:null;
+ if(lobbyNameDraft===null&&me)lobbyNameDraft=me.nameReady===false?(prefs.name||""):me.name;
+ const shownName=wasFocused&&oldValue!==null?oldValue:(lobbyNameDraft!==null?lobbyNameDraft:(me?me.name:prefs.name));
+ const pending=view.players.filter(p=>p.nameReady===false||!String(p.name||"").trim());
+ const dupNames=new Set(view.players.map(p=>String(p.name||"").trim().toLowerCase())).size!==view.players.length;
+ const canStart=view.players.length>=3&&!pending.length&&!dupNames;
+ const startHint=view.players.length<3?`Faltam ${3-view.players.length} jogador(es) para começar.`:pending.length?`Aguardando ${pending.map(p=>esc(p.name)).join(", ")} escolher o nome.`:dupNames?"Tem nomes repetidos na sala — alguém precisa trocar.":"Todo mundo pronto. Que comece o interrogatório!";
+ $("foot").textContent=isHost?"Você é o anfitrião: comece quando todo mundo estiver pronto.":"Escolha seu nome e personagem enquanto aguarda o anfitrião.";
  $("screen").innerHTML=`
  <div class="card" style="text-align:center"><div class="phase">Código da sala</div>
  <div class="roomcode">${esc(roomCode)}</div>
  <div class="btnrow"><button class="btn mint small" id="lbCopyCode">📋 Copiar código</button><button class="btn yellow small" id="lbCopyLink">🔗 Copiar link</button></div>
  <p>${view.players.length}/10 jogadores · mínimo 3 para começar</p></div>
+ <div class="card"><h2>🕵️ Seu perfil na sala</h2>
+ <p>${me&&me.nameReady===false?"Escolha como você vai aparecer para a galera.":"Você pode trocar nome e personagem até a rodada começar."}</p>
+ <div class="field"><label>Seu nome</label><div class="btnrow" style="align-items:stretch"><input id="lbName" maxlength="18" placeholder="Como te chamam?" value="${esc(shownName||"")}" autocomplete="nickname" style="flex:1;min-width:0"><button class="btn mint small" id="lbSaveName" style="flex:0 0 auto">Salvar nome</button></div></div>
+ <div class="field"><label>Seu personagem</label>${avatarPicker(me?me.avatar:prefs.avatar,taken,"data-lav")}</div></div>
  <div class="card"><h2>👥 Na sala</h2>${playerRows(true)}
  ${isHost?`<div class="field"><label>Tempo de interrogatório</label><div id="lbMin">${minutesSeg(view.settings.minutes,"data-min")}</div></div>
- <button class="btn coral" id="lbStart" ${view.players.length<3?"disabled":""}>▶️ Começar a rodada (${view.players.length}/10)</button>`
- :`<p class="hint">⏳ Esperando <b>${esc(pById(view.hostId)?pById(view.hostId).name:"o anfitrião")}</b> começar a rodada…</p>`}
- <div class="field"><label>Trocar meu personagem</label>${avatarPicker(me?me.avatar:prefs.avatar,taken,"data-lav")}</div>
+ <p class="hint">${startHint}</p>
+ <button class="btn coral" id="lbStart" ${canStart?"":"disabled"}>▶️ Começar a rodada (${view.players.length}/10)</button>`
+ :`<p class="hint">⏳ Esperando <b>${esc(pById(view.hostId)?pById(view.hostId).name:"o anfitrião")}</b> começar a rodada…</p><p class="hint">${startHint}</p>`}
  <button class="btn ghost" id="lbLeave">Sair da sala</button></div>`;
  $("lbCopyCode").onclick=()=>copyText(roomCode,"Código copiado!");
  $("lbCopyLink").onclick=()=>copyText(location.origin+location.pathname+"?sala="+roomCode,"Link copiado! Manda para a galera.");
- $("screen").querySelectorAll("[data-lav]").forEach(b=>b.onclick=()=>{prefs.avatar=b.dataset.lav;savePrefs();sfx("tap");dispatch("avatar",{avatar:b.dataset.lav})});
+ const nameInput=$("lbName");
+ nameInput.addEventListener("input",()=>{lobbyNameDraft=nameInput.value});
+ const saveName=()=>{const name=nameInput.value.trim();if(!name){toast("Digite seu nome primeiro 🙂");nameInput.focus();return}
+  lobbyNameDraft=name;prefs.name=name;savePrefs();sfx("tap");dispatch("profile",{name,avatar:me?me.avatar:prefs.avatar})};
+ $("lbSaveName").onclick=saveName;
+ nameInput.addEventListener("keydown",e=>{if(e.key==="Enter")saveName()});
+ nameInput.addEventListener("blur",()=>{const name=nameInput.value.trim();if(name&&me&&(name!==me.name||me.nameReady===false))saveName()});
+ $("screen").querySelectorAll("[data-lav]").forEach(b=>b.onclick=()=>{prefs.avatar=b.dataset.lav;savePrefs();sfx("tap");dispatch("profile",{name:(me&&me.nameReady!==false)?me.name:undefined,avatar:b.dataset.lav})});
  const lm=$("lbMin");if(lm)lm.addEventListener("click",e=>{const b=e.target.closest("[data-min]");if(b)dispatch("settings",{minutes:+b.dataset.min})});
  const st=$("lbStart");if(st)st.onclick=()=>{sfx("card");dispatch("start")};
  $("lbLeave").onclick=leaveRoom;
+ if(wasFocused){nameInput.focus();try{nameInput.setSelectionRange(oldStart,oldEnd)}catch(e){}}
 }
 function copyText(txt,msg){const done=()=>toast(msg);
  if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(txt).then(done).catch(()=>fallbackCopy(txt,done));
@@ -830,7 +858,7 @@ function publishPub(pub){if(mqttCli)mqttCli.publish(topic("pub"),JSON.stringify(
  view=pub;onViewChanged()}
 function publishPriv(token,payload){if(mqttCli)mqttCli.publish(topic("p/"+token),payload,{retain:true,qos:1})}
 function onPub(pub){if(mode==="host")return;view=pub;onViewChanged()}
-function onViewChanged(){if(!view)return;
+function onViewChanged(){if(!view)return;syncSessionProfile();if(view.phase!=="lobby")lobbyNameDraft=null;
  if(view.lastVote&&view.lastVote.seq>lastVoteSeen&&(view.phase==="ask"||view.phase==="reveal")&&mode!=="local"){
   const lv=view.lastVote;lastVoteSeen=lv.seq;
   if(!suspenseBusy){render();showSuspense(lv,()=>{if(view.phase==="ask")toast("Não alcançou a maioria — o interrogatório continua! 🎙️",3400);render()});return}}
@@ -839,17 +867,24 @@ function onViewChanged(){if(!view)return;
  render()}
 function waitingScreen(title,sub){$("screen").innerHTML=`<div class="card" style="text-align:center"><div class="spin"></div><h2>${title}</h2><p>${sub}</p><button class="btn ghost" id="wCancel">Cancelar</button></div>`;
  $("wCancel").onclick=()=>{leaveRoom(true);renderMenu()}}
-function createRoom(name,avatar){mode="host";meId="p"+randId(8);myToken=randId(16);roomCode=randRoom();priv=null;lastVoteSeen=0;cardOpen=false;
+function syncSessionProfile(){if(!view||!meId||mode==="local")return;const me=pById(meId);if(!me)return;
+ const sess=store.get("spyfall_session",null);if(!sess||sess.room!==roomCode||sess.meId!==meId)return;
+ if(sess.name!==me.name||sess.avatar!==me.avatar||sess.nameReady!==(me.nameReady!==false)){
+  store.set("spyfall_session",Object.assign({},sess,{name:me.name,avatar:me.avatar,nameReady:me.nameReady!==false}))}
+ if(me.nameReady!==false&&(prefs.name!==me.name||prefs.avatar!==me.avatar)){prefs.name=me.name;prefs.avatar=me.avatar;savePrefs()}}
+function provisionalProfile(saved){const name=String((saved&&saved.name)||prefs.name||"").trim().slice(0,18);
+ return{name:name||"Novo jogador",nameReady:saved?saved.nameReady!==false&&!!name:!!name,avatar:(saved&&saved.avatar)||prefs.avatar||"medica"}}
+function createRoom(){const prof=provisionalProfile(null);const name=prof.name,avatar=prof.avatar;lobbyNameDraft=null;view=null;mode="host";meId="p"+randId(8);myToken=randId(16);roomCode=randRoom();priv=null;lastVoteSeen=0;cardOpen=false;
  const state=SpyCore.createState(roomCode,prefs.minutes);
  hostSess=new HostSession(state,publishPub,publishPriv);
  clientSess=new ClientSession(meId,myToken,()=>{});
  waitingScreen("Criando sua sala…","Preparando o esconderijo do espião.");
  connectMQTT(()=>{mqttCli.subscribe([topic("act"),topic("p/"+myToken)],{qos:1},()=>{
-  hostSess.handle({type:"join",playerId:meId,token:myToken,name,avatar});
-  store.set("spyfall_session",{room:roomCode,meId,token:myToken,isHost:true,name,avatar});
+  hostSess.handle({type:"join",playerId:meId,token:myToken,name,nameReady:prof.nameReady,avatar});
+  store.set("spyfall_session",{room:roomCode,meId,token:myToken,isHost:true,name,avatar,nameReady:prof.nameReady});syncSessionProfile();
   startPing();sfx("join")})});
 }
-function joinRoom(code,name,avatar,saved){mode="client";roomCode=code;priv=null;lastVoteSeen=0;cardOpen=false;
+function joinRoom(code,saved){const prof=provisionalProfile(saved);let name=prof.name,avatar=prof.avatar;mode="client";roomCode=code;view=null;priv=null;lastVoteSeen=0;cardOpen=false;lobbyNameDraft=null;
  meId=saved?saved.meId:"p"+randId(8);myToken=saved?saved.token:randId(16);
  clientSess=new ClientSession(meId,myToken,act=>{if(mqttCli)mqttCli.publish(topic("act"),JSON.stringify(act),{qos:1})});
  waitingScreen("Entrando na sala "+esc(code)+"…","Procurando o anfitrião…");
@@ -858,9 +893,9 @@ function joinRoom(code,name,avatar,saved){mode="client";roomCode=code;priv=null;
   for(let i=0;i<14&&!view;i++)await new Promise(r=>setTimeout(r,150));
   if(view&&!saved&&view.players.some(p=>p.avatar===avatar)){
    const free=AVATARS.find(a=>!view.players.some(p=>p.avatar===a[0]));
-   if(free){avatar=free[0];prefs.avatar=avatar;savePrefs();toast("Esse personagem já estava em uso — você entrou como "+free[1]+".",3600)}}
-  clientSess.act("join",{name,avatar});
-  store.set("spyfall_session",{room:roomCode,meId,token:myToken,isHost:false,name,avatar});
+   if(free){avatar=free[0];toast("Esse personagem já estava em uso — você entrou como "+free[1]+". Dá para trocar no lobby.",3600)}}
+  clientSess.act("join",{name,nameReady:prof.nameReady,avatar});
+  store.set("spyfall_session",{room:roomCode,meId,token:myToken,isHost:false,name,avatar,nameReady:prof.nameReady});
   startPing();
   const iv=setInterval(()=>{if(view&&view.players.some(p=>p.id===meId)){joined=true;clearTimeout(joinTimeout);clearInterval(iv);sfx("join")}
    if(mode!=="client")clearInterval(iv)},600)})});
@@ -874,9 +909,9 @@ function reconnectSaved(){const sess=store.get("spyfall_session",null);if(!sess)
   clientSess=new ClientSession(meId,myToken,()=>{});
   waitingScreen("Voltando para a sala "+esc(roomCode)+"…","Restaurando a partida de onde parou.");
   connectMQTT(()=>{mqttCli.subscribe([topic("act"),topic("p/"+myToken)],{qos:1},()=>{
-   hostSess.handle({type:"join",playerId:meId,token:myToken,name:sess.name,avatar:sess.avatar});
+   hostSess.handle({type:"join",playerId:meId,token:myToken,name:sess.name,nameReady:sess.nameReady,avatar:sess.avatar});
    hostSess.publishAllPrivate();startPing()})});
- }else joinRoom(sess.room,sess.name,sess.avatar,sess);
+ }else joinRoom(sess.room,sess);
 }
 function startPing(){clearInterval(pingTimer);
  pingTimer=setInterval(()=>{if(mode==="client"&&clientSess)clientSess.act("ping");
@@ -885,7 +920,7 @@ function leaveRoom(silent){if(mode==="client"&&clientSess)clientSess.act("leave"
  clearInterval(pingTimer);
  if(mqttCli){try{mqttCli.end(true)}catch(e){}mqttCli=null}
  store.del("spyfall_session");store.del("spyfall_hoststate");
- mode=null;view=null;priv=null;hostSess=null;clientSess=null;roomCode=null;
+ mode=null;view=null;priv=null;hostSess=null;clientSess=null;roomCode=null;lobbyNameDraft=null;
  if(!silent)renderMenu()}
 /* ----- Timer ----- */
 let ticked30=false,ticked10=false;
@@ -901,7 +936,7 @@ setInterval(()=>{if(!view||view.phase!=="ask"||!view.deadline)return;
 /* ----- Inicialização ----- */
 function preload(){[...ASSETS.places,...Object.values(ASSETS.avatars),ASSETS.logo,ASSETS.spy].forEach(src=>{const i=new Image();i.src=src})}
 function demo(which){mode="host";meId="p1";roomCode="K7PX2Q";
- const mk=(id,name,avatar,score)=>({id,name,avatar,score:score||0,connected:true,accUsed:0,stats:{rounds:2,spyTimes:1,spyWins:0,teamWins:1,goodAccusations:0,goodGuesses:0}});
+ const mk=(id,name,avatar,score)=>({id,name,nameReady:true,avatar,score:score||0,connected:true,accUsed:0,stats:{rounds:2,spyTimes:1,spyWins:0,teamWins:1,goodAccusations:0,goodGuesses:0}});
  view={phase:"lobby",room:roomCode,hostId:"p1",round:2,settings:{minutes:6},turn:{asker:"p1",answerer:"p3",lastAsker:null},
   deadline:Date.now()+272000,readyIds:["p1","p2"],voteSeq:0,lastVote:null,vote:null,reveal:null,
   players:[mk("p1","Gabriel","piloto",5),mk("p2","Ana","medica",4),mk("p3","Bruno","chef",2),mk("p4","Lia","palhaca",6),mk("p5","Miguel","fazendeiro",1)]};
